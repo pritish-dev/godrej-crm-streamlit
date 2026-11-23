@@ -293,11 +293,11 @@ elif commitment_filter != "All Items" and _committed_qty_col and _committed_qty_
     filtered     = filtered[keep]
     filtered_msk = filtered_msk.loc[filtered.index] if not filtered_msk.empty else filtered_msk
 
-# ─── Committed Items Value metric (depends on the Commitment Status filter) ──
+# ─── Committed Items / Order Value metric (label + value follow the Commitment Status filter) ──
 if commitment_filter == "Committed Order":
     _committed_order_val = money_sum(net_basic_num.loc[filtered.index]) if len(filtered) else 0.0
     c4_slot.metric(
-        "COMMITTED ITEMS VALUE", fmt_inr(_committed_order_val),
+        "COMMITTED ORDER VALUE", fmt_inr(_committed_order_val),
         help="Sum of Net Basic Value of the fully-committed orders in the current filtered list",
     )
 else:
