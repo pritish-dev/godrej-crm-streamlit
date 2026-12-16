@@ -668,19 +668,54 @@ def apply_quarterly_store_target(
 # ACTIVE MODE decides which figure the salespeople are measured against:
 #   ASPIRED -> each person's original individual TARGET (default)
 #   100%    -> monthly target × 100%, split in the same proportion
-#   90%     -> monthly target × 90%,  split in the same proportion
-# 100% / 90% are written to "UPDATED TARGET <MONTH>"; switching back to
+#   CUSTOM  -> monthly target × a custom % (e.g. 90%, 95%), split in the
+#              same proportion. The % is saved in the "CUSTOM %" column.
+# 100% / CUSTOM are written to "UPDATED TARGET <MONTH>"; switching back to
 # ASPIRED clears that column so the original targets apply again.
+#
+# The Aspired Target itself can be reset to a fixed % of the monthly target
+# (e.g. 110%) with set_aspired_target_pct(): every salesperson's individual
+# TARGET is rescaled in the same proportion so they add up to that figure.
 STORE_TARGETS_SHEET = "Incentive_Store_Monthly_Targets"
 STORE_TARGETS_HEADERS = [
     "FY", "QUARTER", "MONTH", "MONTHLY TARGET", "ACTIVE MODE", "UPDATED AT",
+    "CUSTOM %",
 ]
 # "ASPIRED" = measure against the individual targets (their sum is the
 # Aspired Target). Older rows saved as "STRETCH" are read as ASPIRED.
 MODE_ASPIRED = "ASPIRED"
 MODE_STRETCH = MODE_ASPIRED  # backward-compatible alias
-TARGET_MODES = {MODE_ASPIRED: None, "100%": 1.00, "90%": 0.90}
-_LEGACY_MODES = {"STRETCH": MODE_ASPIRED}
+MODE_CUSTOM = "CUSTOM"
+# Default % used by CUSTOM mode until one is saved for the month.
+DEFAULT_CUSTOM_PCT = 90.0
+# Mode -> fraction of the monthly target (None = individual targets). For
+# CUSTOM the value is only the default; the month's saved "CUSTOM %" wins.
+TARGET_MODES = {MODE_ASPIRED: None, "100%": 1.00, MODE_CUSTOM: DEFAULT_CUSTOM_PCT / 100}
+# Older rows saved as "90%" are read as CUSTOM at 90%.
+_LEGACY_MODES = {"STRETCH": MODE_ASPIRED, "90%": MODE_CUSTOM}
+# The "set Aspired Target" button resets the aspired sum to this % of the
+# monthly target.
+ASPIRED_TARGET_PCT = 110.0
+# Sensible bounds for a custom %.
+CUSTOM_PCT_MIN, CUSTOM_PCT_MAX = 1.0, 300.0
+
+
+def _valid_custom_pct(v) -> Optional[float]:
+    try:
+        n = round(float(v), 2)
+    except (TypeError, ValueError):
+        return None
+    if n < CUSTOM_PCT_MIN or n > CUSTOM_PCT_MAX:
+        return None
+    return n
+
+
+def mode_fraction(mode: str, custom_pct=None) -> Optional[float]:
+    """Fraction of the monthly target for ``mode`` (None for ASPIRED)."""
+    if mode == MODE_CUSTOM:
+        pct = _valid_custom_pct(custom_pct)
+        return (pct if pct is not None else DEFAULT_CUSTOM_PCT) / 100
+    return TARGET_MODES.get(mode)
 
 # Monthly targets are stored in Lakh. Any stored figure above this many Lakh
 # (₹100 Cr) can only be a rupee amount typed into the box by mistake, so it is
@@ -716,12 +751,17 @@ def get_store_monthly_targets_df() -> pd.DataFrame:
     df["MONTH"] = df["MONTH"].astype(str).str.strip().str.upper()
     df["MONTHLY TARGET"] = pd.to_numeric(df["MONTHLY TARGET"], errors="coerce").fillna(0.0)
     df["ACTIVE MODE"] = df["ACTIVE MODE"].astype(str).str.strip().str.upper()
+    df["CUSTOM %"] = pd.to_numeric(
+        df["CUSTOM %"].astype(str).str.replace("%", "", regex=False).str.strip(),
+        errors="coerce")
     return df
 
 
 def get_monthly_store_setting(fy: str, month: str) -> dict:
-    """Return ``{"monthly_target": Lakh, "mode": "ASPIRED"|"100%"|"90%"}``."""
-    out = {"monthly_target": 0.0, "mode": MODE_STRETCH, "updated_at": ""}
+    """Return ``{"monthly_target": Lakh, "mode": "ASPIRED"|"100%"|"CUSTOM",
+    "custom_pct": float, "updated_at": str}``."""
+    out = {"monthly_target": 0.0, "mode": MODE_STRETCH, "updated_at": "",
+           "custom_pct": DEFAULT_CUSTOM_PCT}
     try:
         df = get_store_monthly_targets_df()
     except Exception:
@@ -733,14 +773,20 @@ def get_monthly_store_setting(fy: str, month: str) -> dict:
     if m.empty:
         return out
     r = m.iloc[-1]
-    mode = _LEGACY_MODES.get(r["ACTIVE MODE"], r["ACTIVE MODE"])
+    raw_mode = r["ACTIVE MODE"]
+    mode = _LEGACY_MODES.get(raw_mode, raw_mode)
     if mode not in TARGET_MODES:
         mode = MODE_ASPIRED
+    custom_pct = _valid_custom_pct(r.get("CUSTOM %"))
+    if custom_pct is None:
+        custom_pct = 90.0 if raw_mode == "90%" else DEFAULT_CUSTOM_PCT
     return {"monthly_target": normalize_target_lakh(r["MONTHLY TARGET"]), "mode": mode,
+            "custom_pct": custom_pct,
             "updated_at": str(r.get("UPDATED AT", "") or "").strip()}
 
 
-def _save_monthly_store_setting(fy: str, month: str, monthly_target=None, mode=None) -> None:
+def _save_monthly_store_setting(fy: str, month: str, monthly_target=None, mode=None,
+                                custom_pct=None) -> None:
     ws = ensure_store_targets_tab()
     fy_c = (fy or "").strip()
     mon_u = (month or "").strip().upper()
@@ -771,6 +817,8 @@ def _save_monthly_store_setting(fy: str, month: str, monthly_target=None, mode=N
         "ACTIVE MODE": (mode if mode is not None
                         else (existing.get("ACTIVE MODE", "") or MODE_STRETCH)),
         "UPDATED AT": _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "CUSTOM %": (_fmt_lakh_cell(custom_pct) if custom_pct is not None
+                     else existing.get("CUSTOM %", "")),
     }
     row_vals = [vals.get(h, existing.get(h, "")) for h in headers]
     if found:
@@ -786,10 +834,20 @@ def _save_monthly_store_setting(fy: str, month: str, monthly_target=None, mode=N
             pass
 
 
-def _apply_mode(fy: str, month: str, monthly_target: float, mode: str) -> dict:
+def mode_label(mode: str, custom_pct=None) -> str:
+    """'ASPIRED' -> 'Aspired Target', '100%' -> '100%', CUSTOM -> '95% (custom)'."""
+    if mode == MODE_CUSTOM:
+        return f"{mode_fraction(mode, custom_pct) * 100:g}% (custom)"
+    if mode == MODE_ASPIRED:
+        return "Aspired Target"
+    return mode
+
+
+def _apply_mode(fy: str, month: str, monthly_target: float, mode: str,
+                custom_pct=None) -> dict:
     """Push ``mode`` onto the salespeople's UPDATED TARGET column."""
     mon_u = (month or "").strip().upper()
-    pct = TARGET_MODES.get(mode)
+    pct = mode_fraction(mode, custom_pct)
     if pct is None:
         n = write_month_updated_targets(fy, mon_u, None)
         return {"ok": True, "msg": (
@@ -799,30 +857,128 @@ def _apply_mode(fy: str, month: str, monthly_target: float, mode: str) -> dict:
         return {"ok": False, "msg": "Set the monthly target first."}
     res = apply_monthly_store_target(fy, mon_u, round(monthly_target * pct, 2))
     if res.get("ok"):
-        res["msg"] = (f"Switched {mon_u.title()} to {mode} of the monthly target "
-                      f"({monthly_target:,.2f} L × {mode} = {res['new_total']:,.2f} L), "
+        lbl = f"{pct * 100:g}%"
+        res["msg"] = (f"Switched {mon_u.title()} to {mode_label(mode, custom_pct)} of the "
+                      f"monthly target ({monthly_target:,.2f} L × {lbl} = "
+                      f"{res['new_total']:,.2f} L), "
                       "split across salespeople in the same proportion as their "
                       "individual targets.")
     return res
 
 
-def set_store_target_mode(fy: str, month: str, mode: str) -> dict:
-    """Switch the month between ASPIRED / 100% / 90% and re-split the
-    salesperson targets accordingly."""
-    mode = (mode or "").strip().upper()
-    mode = _LEGACY_MODES.get(mode, mode)
+def set_store_target_mode(fy: str, month: str, mode: str, custom_pct=None) -> dict:
+    """Switch the month between ASPIRED / 100% / CUSTOM and re-split the
+    salesperson targets accordingly. ``custom_pct`` (e.g. 95) is required for
+    CUSTOM; when omitted the month's saved custom % is used."""
+    raw = (mode or "").strip().upper()
+    mode = _LEGACY_MODES.get(raw, raw)
     if mode not in TARGET_MODES:
         return {"ok": False, "msg": f"Unknown target mode '{mode}'."}
     setting = get_monthly_store_setting(fy, month)
-    res = _apply_mode(fy, month, setting["monthly_target"], mode)
+    pct = None
+    if mode == MODE_CUSTOM:
+        if custom_pct is None:
+            custom_pct = 90.0 if raw == "90%" else setting.get("custom_pct")
+        pct = _valid_custom_pct(custom_pct)
+        if pct is None:
+            return {"ok": False, "msg": (
+                f"Custom % must be between {CUSTOM_PCT_MIN:g} and {CUSTOM_PCT_MAX:g}.")}
+    res = _apply_mode(fy, month, setting["monthly_target"], mode, pct)
     if res.get("ok"):
-        _save_monthly_store_setting(fy, month, mode=mode)
+        _save_monthly_store_setting(fy, month, mode=mode, custom_pct=pct)
     return res
+
+
+def write_month_base_targets(fy: str, month: str, plan: dict) -> int:
+    """Overwrite the original ``TARGET`` cell of every salesperson in ``plan``
+    (SALES PERSON -> Lakh) for ``fy`` + ``month`` in one batch write. Rows not
+    in ``plan`` are left untouched. Returns the number of cells written."""
+    from gspread.utils import rowcol_to_a1
+
+    ws = ensure_targets_tab()
+    fy_c = (fy or "").strip()
+    mon_u = (month or "").strip().upper()
+    all_data = ws.get_all_values()
+    if not all_data or not plan:
+        return 0
+    headers = [str(h).strip().upper() for h in all_data[0]]
+    if "TARGET" not in headers:
+        return 0
+    col_idx = headers.index("TARGET") + 1
+
+    def _idx(name):
+        return headers.index(name) if name in headers else None
+
+    i_sp, i_fy, i_mon = _idx("SALES PERSON"), _idx("FY"), _idx("MONTH")
+    if i_sp is None or i_fy is None or i_mon is None:
+        return 0
+    plan_u = {str(k).strip().upper(): v for k, v in plan.items()}
+
+    updates = []
+    for r_no, row in enumerate(all_data[1:], start=2):
+        row = row + [""] * (len(headers) - len(row))
+        if row[i_fy].strip() != fy_c or row[i_mon].strip().upper() != mon_u:
+            continue
+        person = row[i_sp].strip().upper()
+        if person in plan_u:
+            updates.append({"range": rowcol_to_a1(r_no, col_idx),
+                            "values": [[_fmt_lakh_cell(plan_u[person])]]})
+    if updates:
+        ws.batch_update(updates, value_input_option="USER_ENTERED")
+    for _clearable in (get_df, get_targets_df):
+        try:
+            _clearable.clear()
+        except Exception:
+            pass
+    return len(updates)
+
+
+def set_aspired_target_pct(fy: str, month: str, pct: float = ASPIRED_TARGET_PCT) -> dict:
+    """Reset the month's Aspired Target to ``pct`` % (default 110%) of the
+    saved monthly target. Every salesperson's individual TARGET is rescaled in
+    the same proportion so they add up exactly to the new Aspired Target. If
+    the month is on 100% / CUSTOM mode, the active split is re-applied too.
+
+    Returns ``{"ok", "msg", "rows", "new_total"}``."""
+    fy_c = (fy or "").strip()
+    mon_u = (month or "").strip().upper()
+    try:
+        pct = float(pct)
+    except (TypeError, ValueError):
+        return {"ok": False, "msg": "Invalid percentage."}
+    if pct <= 0:
+        return {"ok": False, "msg": "Percentage must be greater than 0."}
+    setting = get_monthly_store_setting(fy_c, mon_u)
+    monthly = float(setting["monthly_target"])
+    if monthly <= 0:
+        return {"ok": False, "msg": "Set the monthly target first."}
+
+    df = get_targets_df()
+    cur = df[(df["FY"] == fy_c) & (df["MONTH"] == mon_u) & (df["TARGET"] > 0)]
+    current = {str(r["SALES PERSON"]).strip().upper(): float(r["TARGET"])
+               for _, r in cur.iterrows()}
+    new_total = round(monthly * pct / 100, 2)
+    plan = plan_store_target_split(current, new_total)
+    if not plan:
+        return {"ok": False, "msg": (
+            f"No individual salesperson targets for {mon_u.title()} (FY {fy_c}) "
+            "to rescale. Set individual targets first."), "rows": [], "new_total": 0.0}
+
+    write_month_base_targets(fy_c, mon_u, plan)
+    rows = sorted(({"SALES PERSON": p, "OLD": round(current.get(p, 0.0), 2), "NEW": v}
+                   for p, v in plan.items()), key=lambda r: -r["NEW"])
+    msg = (f"Aspired Target for {mon_u.title()} (FY {fy_c}) set to {pct:g}% of the "
+           f"monthly target ({monthly:,.2f} L × {pct:g}% = {new_total:,.2f} L); "
+           f"{len(rows)} salesperson target(s) rescaled in the same proportion.")
+    if setting["mode"] != MODE_ASPIRED:
+        re_res = _apply_mode(fy_c, mon_u, monthly, setting["mode"], setting.get("custom_pct"))
+        msg += " " + re_res.get("msg", "")
+    return {"ok": True, "msg": msg, "rows": rows, "new_total": new_total}
 
 
 def set_monthly_store_target(fy: str, month: str, monthly_target_lakh: float) -> dict:
     """Save the store's 100% monthly target. If the month is currently on
-    100% / 90% mode, the salesperson split is recomputed with the new figure."""
+    100% / CUSTOM mode, the salesperson split is recomputed with the new figure."""
     try:
         tgt = normalize_target_lakh(monthly_target_lakh)
     except (TypeError, ValueError):
@@ -833,7 +989,7 @@ def set_monthly_store_target(fy: str, month: str, monthly_target_lakh: float) ->
     _save_monthly_store_setting(fy, month, monthly_target=tgt)
     msg = f"Monthly target for {str(month).title()} (FY {fy}) saved: {tgt:,.2f} L (100%)."
     if setting["mode"] != MODE_STRETCH:
-        res = _apply_mode(fy, month, tgt, setting["mode"])
+        res = _apply_mode(fy, month, tgt, setting["mode"], setting.get("custom_pct"))
         msg += " " + res.get("msg", "")
         return {"ok": res.get("ok", False), "msg": msg}
     return {"ok": True, "msg": msg}
@@ -841,12 +997,13 @@ def set_monthly_store_target(fy: str, month: str, monthly_target_lakh: float) ->
 
 def reapply_store_mode(fy: str, month: str) -> Optional[dict]:
     """Re-split the month after an individual target changed, if the month is
-    on 100% / 90% mode (so the new person's share is included). No-op on
+    on 100% / CUSTOM mode (so the new person's share is included). No-op on
     ASPIRED."""
     setting = get_monthly_store_setting(fy, month)
     if setting["mode"] == MODE_STRETCH:
         return None
-    return _apply_mode(fy, month, setting["monthly_target"], setting["mode"])
+    return _apply_mode(fy, month, setting["monthly_target"], setting["mode"],
+                       setting.get("custom_pct"))
 
 
 # ─────────────────────────────────────────────────────────────────────────────

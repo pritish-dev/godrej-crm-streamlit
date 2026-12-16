@@ -86,13 +86,18 @@ try:
         reapply_store_mode as _sr_reapply_store_mode,
         TARGET_MODES as _SR_TARGET_MODES,
         MODE_STRETCH as _SR_MODE_STRETCH,
+        MODE_CUSTOM as _SR_MODE_CUSTOM,
+        ASPIRED_TARGET_PCT as _SR_ASPIRED_PCT,
+        set_aspired_target_pct as _sr_set_aspired_target_pct,
     )
     _SR_IQ_AVAILABLE = True
 except Exception:
     _SR_IQ_AVAILABLE = False
     _SR_STORE_STANDARDS = {"90%": 0.90, "100%": 1.00, "110%": 1.10}
-    _SR_TARGET_MODES = {"ASPIRED": None, "100%": 1.00, "90%": 0.90}
+    _SR_TARGET_MODES = {"ASPIRED": None, "100%": 1.00, "CUSTOM": 0.90}
     _SR_MODE_STRETCH = "ASPIRED"
+    _SR_MODE_CUSTOM = "CUSTOM"
+    _SR_ASPIRED_PCT = 110.0
     _SR_QUARTER_MONTHS_MAP = {
         "Q1": ["APRIL", "MAY", "JUNE"],
         "Q2": ["JULY", "AUGUST", "SEPTEMBER"],
@@ -996,7 +1001,7 @@ with st.expander("🎯 Sales Targets & Achievement Tracker", expanded=True):
                         _sr_msg = f"❌ Failed to save target: {_sr_exc}"
                     if _sr_msg.startswith("✅"):
                         st.success(_sr_msg)
-                        # If the month is on 100% / 90% mode, re-split so the
+                        # If the month is on 100% / custom % mode, re-split so the
                         # changed individual target is reflected in the split.
                         try:
                             _sr_re = _sr_reapply_store_mode(_sr_fy, _sr_mon_name)
@@ -1012,18 +1017,20 @@ with st.expander("🎯 Sales Targets & Achievement Tracker", expanded=True):
 
         st.divider()
 
-        # ── Monthly store target (100%) + Aspired / 100% / 90% switch ─────
+        # ── Monthly store target (100%) + Aspired / 100% / Custom % switch ─
         st.subheader("🎯 Monthly Target & Target Mode")
         st.caption(
             "**Monthly Target** = the store's official **100%** figure for the "
             "month. Salespeople are given individual targets which may add up to "
             "*more* than this — that sum is the **Aspired Target** we always aim "
             "for, shown as a % of the monthly target. Depending on the month's "
-            "performance, switch the team to **100%** or **90%** of the monthly "
-            "target: every salesperson's target is then rescaled in the same "
-            "proportion (written to `UPDATED TARGET <MONTH>`; the original "
-            "individual targets are never overwritten). Switch back to "
-            "**Aspired Target** any time to restore the individual targets."
+            "performance, switch the team to **100%** or a **Custom %** of the "
+            "monthly target: every salesperson's target is then rescaled in the "
+            "same proportion (written to `UPDATED TARGET <MONTH>`; the original "
+            "individual targets are kept). Switch back to **Aspired Target** any "
+            "time to restore the individual targets. Use **Set Aspired Target = "
+            "110%** to reset the individual targets so they add up to 110% of "
+            "the monthly target."
         )
 
         _sr_st_today = datetime.now().date()
@@ -1056,6 +1063,7 @@ with st.expander("🎯 Sales Targets & Achievement Tracker", expanded=True):
             _sr_setting = _sr_get_monthly_store_setting(_sr_st_fy, _sr_st_mon)
             _sr_monthly_tgt = float(_sr_setting["monthly_target"])
             _sr_active_mode = _sr_setting["mode"]
+            _sr_custom_pct = float(_sr_setting.get("custom_pct", 90.0) or 90.0)
 
             # Salesperson targets for the month.
             _sr_iq_all = _sr_get_iq_targets_df()
@@ -1084,7 +1092,7 @@ with st.expander("🎯 Sales Targets & Achievement Tracker", expanded=True):
             _sr_mode_lbl = {
                 _SR_MODE_STRETCH: "Aspired Target",
                 "100%": "100% of monthly target",
-                "90%": "90% of monthly target",
+                _SR_MODE_CUSTOM: f"{_sr_custom_pct:g}% of monthly target (custom)",
             }.get(_sr_active_mode, _sr_active_mode)
 
             _sm1, _sm2, _sm3, _sm4 = st.columns(4)
@@ -1113,7 +1121,8 @@ with st.expander("🎯 Sales Targets & Achievement Tracker", expanded=True):
                     text=(f"Aim: {_sr_fmt_lakh(_sr_stretch)} Aspired Target "
                           f"({_sr_stretch_pct:.0f}% of monthly) · "
                           f"100% = {_sr_fmt_lakh(_sr_monthly_tgt)} · "
-                          f"90% = {_sr_fmt_lakh(_sr_monthly_tgt * 0.9)}"),
+                          f"Custom {_sr_custom_pct:g}% = "
+                          f"{_sr_fmt_lakh(_sr_monthly_tgt * _sr_custom_pct / 100)}"),
                 )
 
             # ── 3) Salesperson breakdown ──────────────────────────────────
@@ -1126,9 +1135,11 @@ with st.expander("🎯 Sales Targets & Achievement Tracker", expanded=True):
             else:
                 _sr_plan100 = (_sr_plan_store_target_split(_sr_cur_map, _sr_monthly_tgt)
                                if _sr_monthly_tgt > 0 else {})
-                _sr_plan90 = (_sr_plan_store_target_split(
-                                  _sr_cur_map, round(_sr_monthly_tgt * 0.9, 2))
-                              if _sr_monthly_tgt > 0 else {})
+                _sr_plan_custom = (_sr_plan_store_target_split(
+                                       _sr_cur_map,
+                                       round(_sr_monthly_tgt * _sr_custom_pct / 100, 2))
+                                   if _sr_monthly_tgt > 0 else {})
+                _sr_custom_col = f"At {_sr_custom_pct:g}% custom (L)"
                 _sr_bd_rows = []
                 for _p, _v in sorted(_sr_cur_map.items(), key=lambda kv: -kv[1]):
                     _sr_bd_rows.append({
@@ -1136,7 +1147,7 @@ with st.expander("🎯 Sales Targets & Achievement Tracker", expanded=True):
                         "Individual (Aspired) Target (L)": round(_v, 2),
                         "Share %": round(_v / _sr_stretch * 100, 1) if _sr_stretch else 0.0,
                         "At 100% (L)": _sr_plan100.get(_p, None),
-                        "At 90% (L)": _sr_plan90.get(_p, None),
+                        _sr_custom_col: _sr_plan_custom.get(_p, None),
                         "Active Target (L)": round(_sr_eff_map.get(_p, _v), 2),
                     })
                 _sr_bd_rows.append({
@@ -1144,7 +1155,8 @@ with st.expander("🎯 Sales Targets & Achievement Tracker", expanded=True):
                     "Individual (Aspired) Target (L)": _sr_stretch,
                     "Share %": 100.0,
                     "At 100% (L)": round(sum(_sr_plan100.values()), 2) if _sr_plan100 else None,
-                    "At 90% (L)": round(sum(_sr_plan90.values()), 2) if _sr_plan90 else None,
+                    _sr_custom_col: (round(sum(_sr_plan_custom.values()), 2)
+                                     if _sr_plan_custom else None),
                     "Active Target (L)": _sr_live,
                 })
                 st.dataframe(pd.DataFrame(_sr_bd_rows),
@@ -1169,7 +1181,7 @@ with st.expander("🎯 Sales Targets & Achievement Tracker", expanded=True):
                 value=False,
                 key="sr_show_target_editor",
                 help="Hidden by default. Turn on to edit the saved monthly "
-                     "target or switch Aspired Target / 100% / 90%.",
+                     "target or switch Aspired Target / 100% / Custom %.",
             ):
                 # ── 1) Set the monthly (100%) target ──────────────────────────
                 with st.form("sr_monthly_target_form"):
@@ -1205,6 +1217,51 @@ with st.expander("🎯 Sales Targets & Achievement Tracker", expanded=True):
                     else:
                         st.error("❌ " + _sr_mt_res.get("msg", "Could not save."))
 
+                # ── 2) Reset the Aspired Target to 110% of the monthly target ─
+                if _sr_cur_map and _sr_monthly_tgt > 0:
+                    _sr_asp_new = round(_sr_monthly_tgt * _SR_ASPIRED_PCT / 100, 2)
+                    st.markdown(
+                        f"**Aspired Target → {_SR_ASPIRED_PCT:g}% of monthly target** "
+                        f"({_sr_fmt_lakh(_sr_monthly_tgt)} × {_SR_ASPIRED_PCT:g}% = "
+                        f"**{_sr_fmt_lakh(_sr_asp_new)}**, currently "
+                        f"{_sr_fmt_lakh(_sr_stretch)}). Each salesperson's individual "
+                        "target is rescaled in the same proportion."
+                    )
+                    _sr_asp_plan = _sr_plan_store_target_split(_sr_cur_map, _sr_asp_new)
+                    if _sr_asp_plan:
+                        st.dataframe(
+                            pd.DataFrame([
+                                {"Sales Person": _p,
+                                 "Current Individual Target (L)": round(_sr_cur_map[_p], 2),
+                                 f"New at {_SR_ASPIRED_PCT:g}% (L)": _v}
+                                for _p, _v in sorted(_sr_asp_plan.items(),
+                                                     key=lambda kv: -kv[1])
+                            ]),
+                            use_container_width=True, hide_index=True,
+                        )
+                    if st.button(
+                        f"🎯 Set Aspired Target = {_SR_ASPIRED_PCT:g}% of Monthly Target "
+                        f"({_sr_fmt_lakh(_sr_asp_new)})",
+                        use_container_width=True,
+                        key="sr_aspired_110",
+                        disabled=abs(_sr_asp_new - _sr_stretch) < 0.01,
+                    ):
+                        with st.spinner("Rescaling individual targets…"):
+                            try:
+                                _sr_ares = _sr_set_aspired_target_pct(
+                                    _sr_st_fy, _sr_st_mon, _SR_ASPIRED_PCT)
+                            except Exception as _sr_exc:
+                                _sr_ares = {"ok": False, "msg": f"Failed: {_sr_exc}"}
+                        if _sr_ares.get("ok"):
+                            st.success("✅ " + _sr_ares.get("msg", "Updated."))
+                            st.cache_data.clear()
+                            st.rerun()
+                        else:
+                            st.error("❌ " + _sr_ares.get("msg", "Could not update."))
+                elif _sr_cur_map:
+                    st.info(f"Save the monthly target first to set the Aspired "
+                            f"Target to {_SR_ASPIRED_PCT:g}%.")
+
                 if _sr_cur_map:
                     # ── 4) Switch mode ────────────────────────────────────────
                     _sr_mode_opts = list(_SR_TARGET_MODES.keys())
@@ -1212,8 +1269,7 @@ with st.expander("🎯 Sales Targets & Achievement Tracker", expanded=True):
                         _SR_MODE_STRETCH: f"Aspired Target — individual targets ({_sr_fmt_lakh(_sr_stretch)})",
                         "100%": (f"100% — {_sr_fmt_lakh(_sr_monthly_tgt)}"
                                  if _sr_monthly_tgt > 0 else "100% (set monthly target)"),
-                        "90%": (f"90% — {_sr_fmt_lakh(_sr_monthly_tgt * 0.9)}"
-                                if _sr_monthly_tgt > 0 else "90% (set monthly target)"),
+                        _SR_MODE_CUSTOM: "Custom %",
                     }
                     _sr_new_mode = st.radio(
                         "Measure salespeople against",
@@ -1224,21 +1280,47 @@ with st.expander("🎯 Sales Targets & Achievement Tracker", expanded=True):
                         horizontal=True,
                         key=f"sr_mode_{_sr_st_fy}_{_sr_st_mon}",
                     )
+                    _sr_new_custom = None
+                    if _sr_new_mode == _SR_MODE_CUSTOM:
+                        _cp1, _cp2 = st.columns([1, 2])
+                        with _cp1:
+                            _sr_new_custom = float(st.number_input(
+                                "Custom % of monthly target",
+                                min_value=1.0, max_value=300.0,
+                                value=_sr_custom_pct, step=1.0, format="%.1f",
+                                key=f"sr_custom_pct_{_sr_st_fy}_{_sr_st_mon}",
+                                help="e.g. 90 for 90%, 95 for 95%. Every salesperson's "
+                                     "target is rescaled in the same proportion.",
+                            ))
+                        with _cp2:
+                            if _sr_monthly_tgt > 0:
+                                st.write("")
+                                st.markdown(
+                                    f"= **{_sr_fmt_lakh(_sr_monthly_tgt * _sr_new_custom / 100)}** "
+                                    f"({_sr_fmt_lakh(_sr_monthly_tgt)} × {_sr_new_custom:g}%)"
+                                )
                     _sr_need_mt = (_SR_TARGET_MODES.get(_sr_new_mode) is not None
                                    and _sr_monthly_tgt <= 0)
                     if _sr_need_mt:
-                        st.info("Save the monthly target first to use 100% / 90%.")
+                        st.info("Save the monthly target first to use 100% / Custom %.")
+                    _sr_unchanged = (_sr_new_mode == _sr_active_mode and (
+                        _sr_new_mode != _SR_MODE_CUSTOM
+                        or abs((_sr_new_custom or 0) - _sr_custom_pct) < 0.005))
+                    _sr_apply_lbl = (f"{_sr_new_custom:g}% (custom)"
+                                     if _sr_new_mode == _SR_MODE_CUSTOM
+                                     else ("Aspired Target" if _sr_new_mode == _SR_MODE_STRETCH
+                                           else _sr_new_mode))
                     if st.button(
-                        f"🔁 Apply '{_sr_new_mode}' to {_sr_scope_lbl}",
+                        f"🔁 Apply '{_sr_apply_lbl}' to {_sr_scope_lbl}",
                         type="primary",
                         use_container_width=True,
                         key="sr_mode_apply",
-                        disabled=(_sr_new_mode == _sr_active_mode) or _sr_need_mt,
+                        disabled=_sr_unchanged or _sr_need_mt,
                     ):
                         with st.spinner("Updating salesperson targets…"):
                             try:
                                 _sr_mres = _sr_set_store_target_mode(
-                                    _sr_st_fy, _sr_st_mon, _sr_new_mode)
+                                    _sr_st_fy, _sr_st_mon, _sr_new_mode, _sr_new_custom)
                             except Exception as _sr_exc:
                                 _sr_mres = {"ok": False, "msg": f"Failed: {_sr_exc}"}
                         if _sr_mres.get("ok"):
