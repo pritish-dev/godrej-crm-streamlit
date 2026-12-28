@@ -59,6 +59,8 @@ _OPS_SHEETS: frozenset[str] = frozenset({
     "OLD_SHEET_DETAILS",
     "Stock",
     "RPL Stock",
+    # Create RPL LIST page → frequently booked items + quantities
+    "Create_RPL_list",
     # RPL Stock page → "Request for delivery for showroom display" email To/CC
     "RPL_DISPLAY_REQUEST",
     "comitted Delivery reminder email",
