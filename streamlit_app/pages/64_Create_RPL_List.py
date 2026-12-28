@@ -7,7 +7,7 @@ OPS tab "Create_RPL_list". Sub-page under "Inventory and Stocks".
 Each item is categorised as Home Furniture / Home Storage / Kreation from the
 Product Catalogue, with a category filter above the table.
 
-Staff can change the Booking Quantity (− / +), add items from the Product
+Staff can change the Booking Quantity (− / +; 0 removes the item), add items from the Product
 Catalogue, tick items and either save an Excel list as a Gmail draft
 (Create RPL) or download it. Logic: services/create_rpl_service.py.
 """
@@ -24,7 +24,7 @@ import streamlit as st
 from services import create_rpl_service as rpl
 
 # Streamlit can keep an older copy of the service in memory after an update.
-if not hasattr(rpl, "COL_CAT"):
+if not hasattr(rpl, "active_items"):
     rpl = importlib.reload(rpl)
 COL_CODE, COL_DESC, COL_CAT = rpl.COL_CODE, rpl.COL_DESC, rpl.COL_CAT
 COL_FREQ, COL_QTY = rpl.COL_FREQ, rpl.COL_QTY
@@ -90,7 +90,8 @@ if "crpl_df" not in ss or refresh:
                 except Exception:
                     st.stop()
 
-df: pd.DataFrame = ss.crpl_df
+df: pd.DataFrame = ss.crpl_df         # everything in the sheet
+live = rpl.active_items(df)           # without the removed items (quantity 0)
 
 
 def _save(new_df: pd.DataFrame) -> bool:
@@ -118,7 +119,7 @@ if ss.crpl_dirty:
 # ─── Add items from the Product Catalogue ─────────────────────────────────────
 st.markdown("### ➕ Add items from the Product Catalogue")
 cat = _catalogue_items()
-present = set(_keys(df))
+present = set(_keys(live))
 labels = {r[COL_CODE]: f"{r[COL_CODE]} — {r[COL_DESC]} ({r['Product']})"
           for r in cat.to_dict("records") if r[COL_CODE] not in present}
 a1, a2 = st.columns([5, 1], vertical_alignment="bottom")
@@ -131,7 +132,9 @@ if a2.button("➕ Add to list", use_container_width=True, disabled=not to_add):
     extra = cat[cat[COL_CODE].isin(to_add)][[COL_CODE, COL_DESC, COL_CAT]].copy()
     extra[COL_FREQ] = [int(ss.crpl_booked.get(c, 0)) for c in extra[COL_CODE]]
     extra[COL_QTY] = 1
-    new_df = rpl.clean_list(pd.concat([df, extra], ignore_index=True))
+    # A removed item that is added again replaces its quantity-0 row.
+    keep = df[[k not in to_add for k in _keys(df)]]
+    new_df = rpl.clean_list(pd.concat([keep, extra], ignore_index=True))
     if _save(new_df):
         _set_list(new_df)
         ss.crpl_sel |= set(to_add)
@@ -139,17 +142,34 @@ if a2.button("➕ Add to list", use_container_width=True, disabled=not to_add):
         st.rerun()
 
 # ─── Table ────────────────────────────────────────────────────────────────────
-st.markdown(f"### 📋 RPL List — {len(df)} items")
-if df.empty:
-    st.info("No item was booked 2 or more times in the last 6 months.")
+st.markdown(f"### 📋 RPL List — {len(live)} items")
+st.caption("To remove an item, press **−** until its Booking Quantity is 0.")
+
+removed = df[df[COL_QTY] == 0]
+if not removed.empty:
+    with st.expander(f"🗑️ Removed items ({len(removed)})"):
+        names = dict(zip(_keys(removed), (removed[COL_CODE] + " " + removed[COL_DESC]).str.strip()))
+        back = st.multiselect("Put items back in the list", list(names),
+                              format_func=lambda k: names.get(k, k),
+                              key=f"crpl_back_{ss.crpl_nonce}")
+        if st.button("↩️ Restore", disabled=not back):
+            new_df = df.copy()
+            new_df.loc[[k in back for k in _keys(df)], COL_QTY] = 1
+            if _save(new_df):
+                _set_list(new_df)
+                ss.crpl_msg = f"✅ Restored {len(back)} item(s)."
+                st.rerun()
+
+if live.empty:
+    st.info("There are no items in the list.")
     st.stop()
 
-view = df.assign(_key=_keys(df))
+view = live.assign(_key=_keys(live))
 t0, t1, t2, t3, t4 = st.columns([1.8, 2.4, 1, 1.4, 1.3], vertical_alignment="bottom")
 counts = view[COL_CAT].value_counts()
 category = t0.selectbox(
     "🗂️ Category", ["All"] + [c for c in rpl.CATEGORIES if c != rpl.CAT_OTHERS or c in counts],
-    format_func=lambda c: f"{c} ({len(df) if c == 'All' else counts.get(c, 0)})",
+    format_func=lambda c: f"{c} ({len(live) if c == 'All' else counts.get(c, 0)})",
     key="crpl_category",
 )
 if category != "All":
@@ -183,9 +203,15 @@ def _toggle(key: str, widget: str) -> None:
     (ss.crpl_sel.add if ss[widget] else ss.crpl_sel.discard)(key)
 
 
-def _change_qty(idx: int, widget: str) -> None:
-    ss.crpl_df.at[idx, COL_QTY] = int(ss[widget])
+def _change_qty(idx: int, key: str, widget: str) -> None:
+    qty = int(ss[widget])
+    ss.crpl_df.at[idx, COL_QTY] = qty
     ss.crpl_dirty = True
+    if qty == 0:                      # removed: save at once, like adding an item
+        ss.crpl_sel.discard(key)
+        if _save(ss.crpl_df):
+            ss.crpl_dirty = False
+            ss.crpl_msg = f"🗑️ Removed {ss.crpl_df.at[idx, COL_DESC]} from the list."
 
 
 WIDTHS = [0.6, 2, 3.4, 1.6, 1.6, 1.8]
@@ -208,12 +234,12 @@ with st.container(border=True):
         cols[2].text(row[COL_DESC])
         cols[3].text(row[COL_CAT])
         cols[4].text(str(row[COL_FREQ]))
-        cols[5].number_input(f"Quantity {row[COL_DESC]}", min_value=1, step=1, key=w_qty,
+        cols[5].number_input(f"Quantity {row[COL_DESC]}", min_value=0, step=1, key=w_qty,
                              label_visibility="collapsed", on_change=_change_qty,
-                             args=(idx, w_qty))
+                             args=(idx, key, w_qty))
 
 # ─── Create RPL / download ────────────────────────────────────────────────────
-chosen = df[[k in ss.crpl_sel for k in _keys(df)]]
+chosen = live[[k in ss.crpl_sel for k in _keys(live)]]
 st.markdown(f"### 🧾 Selected — {len(chosen)} item(s)")
 if chosen.empty:
     st.info("Tick one or more items in the table to create the RPL.")

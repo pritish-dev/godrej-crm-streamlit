@@ -15,7 +15,9 @@ CATEGORY of their order line, else "Others" (e.g. mattresses).
 
 Booking Frequency = number of different orders the item was booked in
 (cancelled items / orders are not counted). Booking Quantity starts at 1 and is
-edited by staff; a refresh of the analysis never resets it.
+edited by staff; a refresh of the analysis never resets it. Quantity 0 means
+"removed": the row stays in the sheet, so that a refresh does not bring the item
+back, but the page does not show it.
 
 Rows with a saved frequency below MIN_BOOKINGS can only have been added by hand
 from the Product Catalogue, so a refresh always keeps them.
@@ -261,7 +263,7 @@ def clean_list(df: pd.DataFrame) -> pd.DataFrame:
     df[COL_CAT] = [known.get(norm_desc(v).upper(), "") for v in df[COL_CAT]]
     df[COL_CAT] = df[COL_CAT].astype(object)
     df[COL_FREQ] = [max(_to_int(v, 0), 0) for v in df[COL_FREQ]]
-    df[COL_QTY]  = [max(_to_int(v, 1), 1) for v in df[COL_QTY]]
+    df[COL_QTY]  = [max(_to_int(v, 1), 0) for v in df[COL_QTY]]
     df = df[(df[COL_CODE] != "") | (df[COL_DESC] != "")]
     keys = pd.Series([item_key(c, d) for c, d in zip(df[COL_CODE], df[COL_DESC])],
                      index=df.index, dtype=object)
@@ -270,11 +272,16 @@ def clean_list(df: pd.DataFrame) -> pd.DataFrame:
                           kind="stable").reset_index(drop=True)
 
 
+def active_items(df: pd.DataFrame) -> pd.DataFrame:
+    """The items to show: everything not removed (quantity 0). Keeps the index."""
+    return df[df[COL_QTY] > 0]
+
+
 def merge_list(saved: pd.DataFrame, booked: pd.DataFrame, catalogue: pd.DataFrame,
                complete: bool = True) -> pd.DataFrame:
     """
-    Fresh analysis + saved sheet → new list. Saved quantities and hand-added
-    items survive. With complete=False (an order tab could not be read) no
+    Fresh analysis + saved sheet → new list. Saved quantities, hand-added items
+    and removed items (quantity 0) survive. With complete=False (an order tab could not be read) no
     saved row is dropped and no frequency is lowered.
     Category: catalogue first, then the order line, then what the sheet says —
     so a category typed in the sheet for an "Others" item is kept.
@@ -289,7 +296,7 @@ def merge_list(saved: pd.DataFrame, booked: pd.DataFrame, catalogue: pd.DataFram
         by_hand = r[COL_FREQ] < MIN_BOOKINGS
         if not complete:
             now = max(now, r[COL_FREQ])
-        elif now < MIN_BOOKINGS and not by_hand:
+        elif now < MIN_BOOKINGS and not by_hand and r[COL_QTY] > 0:
             continue
         cat = (cat_cat.get(r[COL_CODE])
                or (freq[k][COL_CAT] if k in freq else categorise("", r[COL_DESC])))
