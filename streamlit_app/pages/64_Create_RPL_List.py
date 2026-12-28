@@ -4,10 +4,14 @@ pages/64_Create_RPL_List.py
 CREATE RPL LIST — items booked at least twice in the last 6 months, kept in the
 OPS tab "Create_RPL_list". Sub-page under "Inventory and Stocks".
 
+Each item is categorised as Home Furniture / Home Storage / Kreation from the
+Product Catalogue, with a category filter above the table.
+
 Staff can change the Booking Quantity (− / +), add items from the Product
 Catalogue, tick items and either save an Excel list as a Gmail draft
 (Create RPL) or download it. Logic: services/create_rpl_service.py.
 """
+import importlib
 import os
 import sys
 
@@ -18,7 +22,12 @@ import pandas as pd
 import streamlit as st
 
 from services import create_rpl_service as rpl
-from services.create_rpl_service import COL_CODE, COL_DESC, COL_FREQ, COL_QTY
+
+# Streamlit can keep an older copy of the service in memory after an update.
+if not hasattr(rpl, "COL_CAT"):
+    rpl = importlib.reload(rpl)
+COL_CODE, COL_DESC, COL_CAT = rpl.COL_CODE, rpl.COL_DESC, rpl.COL_CAT
+COL_FREQ, COL_QTY = rpl.COL_FREQ, rpl.COL_QTY
 
 st.set_page_config(layout="wide", page_title="Create RPL LIST", page_icon="📝")
 
@@ -36,7 +45,7 @@ ss.setdefault("crpl_dirty", False)    # quantities changed but not yet saved
 
 
 @st.cache_data(show_spinner=False)
-def _catalogue() -> pd.DataFrame:
+def _catalogue_items() -> pd.DataFrame:
     return rpl.load_catalogue_items()
 
 
@@ -58,6 +67,8 @@ refresh = c1.button("🔄 Refresh 6-month analysis", use_container_width=True,
                     help="Recount the bookings. Quantities and added items are kept.")
 save_slot = c2.empty()
 
+if "crpl_df" in ss and COL_CAT not in ss.crpl_df.columns:
+    del ss.crpl_df                    # session opened before Category existed
 if "crpl_df" not in ss or refresh:
     with st.spinner("Analysing the bookings of the last 6 months…"):
         try:
@@ -106,7 +117,7 @@ if ss.crpl_dirty:
 
 # ─── Add items from the Product Catalogue ─────────────────────────────────────
 st.markdown("### ➕ Add items from the Product Catalogue")
-cat = _catalogue()
+cat = _catalogue_items()
 present = set(_keys(df))
 labels = {r[COL_CODE]: f"{r[COL_CODE]} — {r[COL_DESC]} ({r['Product']})"
           for r in cat.to_dict("records") if r[COL_CODE] not in present}
@@ -114,10 +125,10 @@ a1, a2 = st.columns([5, 1], vertical_alignment="bottom")
 to_add = a1.multiselect(
     "Type an item code or item description", list(labels),
     format_func=lambda c: labels.get(c, c), key=f"crpl_add_{ss.crpl_nonce}",
-    placeholder="e.g. 56101508SD05120 or Sentinel",
+    placeholder="e.g. 30161803SD01119 or Slimline",
 )
 if a2.button("➕ Add to list", use_container_width=True, disabled=not to_add):
-    extra = cat[cat[COL_CODE].isin(to_add)][[COL_CODE, COL_DESC]].copy()
+    extra = cat[cat[COL_CODE].isin(to_add)][[COL_CODE, COL_DESC, COL_CAT]].copy()
     extra[COL_FREQ] = [int(ss.crpl_booked.get(c, 0)) for c in extra[COL_CODE]]
     extra[COL_QTY] = 1
     new_df = rpl.clean_list(pd.concat([df, extra], ignore_index=True))
@@ -134,7 +145,15 @@ if df.empty:
     st.stop()
 
 view = df.assign(_key=_keys(df))
-t1, t2, t3, t4 = st.columns([3, 1, 1.3, 1.3], vertical_alignment="bottom")
+t0, t1, t2, t3, t4 = st.columns([1.8, 2.4, 1, 1.4, 1.3], vertical_alignment="bottom")
+counts = view[COL_CAT].value_counts()
+category = t0.selectbox(
+    "🗂️ Category", ["All"] + [c for c in rpl.CATEGORIES if c != rpl.CAT_OTHERS or c in counts],
+    format_func=lambda c: f"{c} ({len(df) if c == 'All' else counts.get(c, 0)})",
+    key="crpl_category",
+)
+if category != "All":
+    view = view[view[COL_CAT] == category]
 search = t1.text_input("🔎 Find in list", placeholder="Item code or description…").strip()
 if search:
     hit = pd.Series(False, index=view.index)
@@ -144,7 +163,7 @@ if search:
 
 per_page = t2.selectbox("Rows per page", [25, 50, 100])
 if t3.button("☑️ Select all shown", use_container_width=True, disabled=view.empty,
-             help="Ticks every item matching the search, on all pages."):
+             help="Ticks every item matching the category and search, on all pages."):
     ss.crpl_sel |= set(view["_key"])
     ss.crpl_nonce += 1
     st.rerun()
@@ -157,7 +176,7 @@ pages = max(1, -(-len(view) // per_page))
 page = 1
 if pages > 1:
     page = st.selectbox("Page", range(1, pages + 1), format_func=lambda p: f"{p} of {pages}",
-                        key=f"crpl_page_{search}_{per_page}")
+                        key=f"crpl_page_{category}_{search}_{per_page}")
 
 
 def _toggle(key: str, widget: str) -> None:
@@ -169,10 +188,12 @@ def _change_qty(idx: int, widget: str) -> None:
     ss.crpl_dirty = True
 
 
-WIDTHS = [0.6, 2, 4, 1.6, 1.8]
+WIDTHS = [0.6, 2, 3.4, 1.6, 1.6, 1.8]
+if view.empty:
+    st.info("No items match this category / search.")
 with st.container(border=True):
     for col, title in zip(st.columns(WIDTHS),
-                          ["Select", COL_CODE, COL_DESC, "Booking Frequency (6 months)", COL_QTY]):
+                          ["Select", COL_CODE, COL_DESC, COL_CAT, "Booking Frequency (6 months)", COL_QTY]):
         col.markdown(f"**{title}**")
     for idx, row in view.iloc[(page - 1) * per_page: page * per_page].iterrows():
         key = row["_key"]
@@ -185,8 +206,9 @@ with st.container(border=True):
                          on_change=_toggle, args=(key, w_sel))
         cols[1].text(row[COL_CODE] or "— no code —")
         cols[2].text(row[COL_DESC])
-        cols[3].text(str(row[COL_FREQ]))
-        cols[4].number_input(f"Quantity {row[COL_DESC]}", min_value=1, step=1, key=w_qty,
+        cols[3].text(row[COL_CAT])
+        cols[4].text(str(row[COL_FREQ]))
+        cols[5].number_input(f"Quantity {row[COL_DESC]}", min_value=1, step=1, key=w_qty,
                              label_visibility="collapsed", on_change=_change_qty,
                              args=(idx, w_qty))
 

@@ -7,7 +7,11 @@ Finds every item booked at least MIN_BOOKINGS times in the last WINDOW_MONTHS
 months across the Franchise + 4S order tabs listed in SHEET_DETAILS, and keeps
 the list in the OPS sheet tab "Create_RPL_list":
 
-    Item Code | Item Description | Booking Frequency | Booking Quantity
+    Item Code | Item Description | Category | Booking Frequency | Booking Quantity
+
+Category (Home Furniture / Home Storage / Kreation) comes from the item's
+section in the Product Catalogue. Items that are not in the catalogue use the
+CATEGORY of their order line, else "Others" (e.g. mattresses).
 
 Booking Frequency = number of different orders the item was booked in
 (cancelled items / orders are not counted). Booking Quantity starts at 1 and is
@@ -32,10 +36,17 @@ from services.delivery_status import is_cancelled
 RPL_LIST_SHEET = "Create_RPL_list"
 COL_CODE = "Item Code"
 COL_DESC = "Item Description"
+COL_CAT  = "Category"
 COL_FREQ = "Booking Frequency"
 COL_QTY  = "Booking Quantity"
-LIST_COLUMNS   = [COL_CODE, COL_DESC, COL_FREQ, COL_QTY]
+LIST_COLUMNS   = [COL_CODE, COL_DESC, COL_CAT, COL_FREQ, COL_QTY]
 EXPORT_COLUMNS = [COL_CODE, COL_DESC]
+
+CAT_FURNITURE = "Home Furniture"
+CAT_STORAGE   = "Home Storage"
+CAT_KREATION  = "Kreation"
+CAT_OTHERS    = "Others"
+CATEGORIES    = [CAT_FURNITURE, CAT_STORAGE, CAT_KREATION, CAT_OTHERS]
 
 WINDOW_MONTHS = 6
 MIN_BOOKINGS  = 2
@@ -69,6 +80,25 @@ def item_key(code, desc) -> str:
     return c or "NAME:" + norm_desc(desc).upper()
 
 
+def categorise(section, desc="") -> str:
+    """
+    Catalogue section ("Kreation X3 > Filler Panel", "Home Storage > SLIMLINE",
+    "Bedroom Furniture > …") or order-sheet CATEGORY ("HF", "HOME STORAGE") →
+    one of CATEGORIES. Only the part before ">" counts, so a bed's
+    "Bedroom Furniture > BOX STORAGE" stays furniture.
+    """
+    top = norm_desc(section).split(">")[0].strip().upper()
+    name = norm_desc(desc).upper()
+    if "KREATION" in top or "KREATION" in name or name.startswith("KREX"):
+        return CAT_KREATION
+    if "STORAGE" in top or top == "HS":
+        return CAT_STORAGE
+    if top == "HF" or any(w in top for w in (
+            "FURNITURE", "SOFA", "UPMODS", "SEATING", "OCCASIONAL")):
+        return CAT_FURNITURE
+    return CAT_OTHERS
+
+
 def parse_order_date(v):
     """dd-mm-yyyy / dd.mm.yy / dd-Mon-yyyy / ISO / Sheets serial → Timestamp or NaT."""
     s = str(v).strip()
@@ -94,7 +124,7 @@ def _to_int(v, default: int) -> int:
 # ── Product Catalogue ─────────────────────────────────────────────────────────
 
 def load_catalogue_items() -> pd.DataFrame:
-    """Every item of the Product Catalogue page: Item Code | Item Description | Product."""
+    """Every item of the Product Catalogue page: Item Code | Item Description | Category | Product."""
     with open(CATALOG_FILE, encoding="utf-8") as fh:
         products = json.load(fh).get("products", [])
     seen: dict[str, dict] = {}
@@ -104,16 +134,20 @@ def load_catalogue_items() -> pd.DataFrame:
                 code = norm_code(it.get("code")) or norm_code(it.get("ln_code"))
                 desc = norm_desc(it.get("name"))
                 if code and desc and code not in seen:
+                    # Everything the catalogue doesn't file under Kreation or
+                    # Home Storage is furniture (beds, sofas, tables, …).
+                    cat = categorise(it.get("category"), desc)
                     seen[code] = {COL_CODE: code, COL_DESC: desc,
+                                  COL_CAT: CAT_FURNITURE if cat == CAT_OTHERS else cat,
                                   "Product": norm_desc(p.get("name"))}
-    return pd.DataFrame(list(seen.values()), columns=[COL_CODE, COL_DESC, "Product"])
+    return pd.DataFrame(list(seen.values()), columns=[COL_CODE, COL_DESC, COL_CAT, "Product"])
 
 
 # ── Booking analysis ──────────────────────────────────────────────────────────
 
 def _booked_lines(df: pd.DataFrame, sheet: str) -> pd.DataFrame:
-    """One order tab → live booked lines: date, order, code, desc."""
-    out_cols = ["date", "order", "code", "desc"]
+    """One order tab → live booked lines: date, order, code, desc, section."""
+    out_cols = ["date", "order", "code", "desc", "section"]
     df = df.copy()
     df.columns = [" ".join(str(c).split()).upper() for c in df.columns]
     df = df.loc[:, ~df.columns.duplicated()].reset_index(drop=True)
@@ -142,6 +176,7 @@ def _booked_lines(df: pd.DataFrame, sheet: str) -> pd.DataFrame:
         "order": [f"{sheet}|{o}" if o else f"{sheet}|row{i}" for i, o in order.items()],
         "code": df["ITEM CODE"].map(norm_code) if "ITEM CODE" in df.columns else "",
         "desc": df["PRODUCT NAME"].map(norm_desc),
+        "section": df["CATEGORY"].map(norm_desc) if "CATEGORY" in df.columns else "",
     })
     out = out[~dead]
     return out[(out["code"] != "") | (out["desc"] != "")]
@@ -159,7 +194,7 @@ def analyse_bookings(tabs: dict[str, pd.DataFrame], catalogue: pd.DataFrame,
              if df is not None and not df.empty]
     parts = [p for p in parts if not p.empty]
     if not parts:
-        return pd.DataFrame(columns=EXPORT_COLUMNS + [COL_FREQ])
+        return pd.DataFrame(columns=EXPORT_COLUMNS + [COL_CAT, COL_FREQ])
     lines = pd.concat(parts, ignore_index=True)
     lines = lines[(lines["date"] >= start) & (lines["date"] < today + pd.Timedelta(days=1))]
 
@@ -175,15 +210,20 @@ def analyse_bookings(tabs: dict[str, pd.DataFrame], catalogue: pd.DataFrame,
                      for c, d in zip(lines["code"], lines["desc"])]
 
     cat_desc = dict(zip(catalogue[COL_CODE], catalogue[COL_DESC]))
+    cat_cat  = dict(zip(catalogue[COL_CODE], catalogue[COL_CAT]))
     lines["key"] = [item_key(c, d) for c, d in zip(lines["code"], lines["desc"])]
     rows = []
     for _, g in lines.sort_values("date", kind="stable").groupby("key", sort=False):
         code = g["code"].iloc[0]
         names = g.loc[g["desc"] != "", "desc"]
+        desc = names.iloc[-1] if len(names) else cat_desc.get(code, "")
+        sections = g.loc[g["section"] != "", "section"]
         rows.append({COL_CODE: code,
-                     COL_DESC: names.iloc[-1] if len(names) else cat_desc.get(code, ""),
+                     COL_DESC: desc,
+                     COL_CAT: cat_cat.get(code) or categorise(
+                         sections.iloc[-1] if len(sections) else "", desc),
                      COL_FREQ: int(g["order"].nunique())})
-    return pd.DataFrame(rows, columns=EXPORT_COLUMNS + [COL_FREQ])
+    return pd.DataFrame(rows, columns=EXPORT_COLUMNS + [COL_CAT, COL_FREQ])
 
 
 def load_order_tabs() -> tuple[dict[str, pd.DataFrame], list[str]]:
@@ -217,6 +257,9 @@ def clean_list(df: pd.DataFrame) -> pd.DataFrame:
     df = df[LIST_COLUMNS]
     df[COL_CODE] = df[COL_CODE].map(norm_code).astype(object)
     df[COL_DESC] = df[COL_DESC].map(norm_desc).astype(object)
+    known = {c.upper(): c for c in CATEGORIES}
+    df[COL_CAT] = [known.get(norm_desc(v).upper(), "") for v in df[COL_CAT]]
+    df[COL_CAT] = df[COL_CAT].astype(object)
     df[COL_FREQ] = [max(_to_int(v, 0), 0) for v in df[COL_FREQ]]
     df[COL_QTY]  = [max(_to_int(v, 1), 1) for v in df[COL_QTY]]
     df = df[(df[COL_CODE] != "") | (df[COL_DESC] != "")]
@@ -227,15 +270,18 @@ def clean_list(df: pd.DataFrame) -> pd.DataFrame:
                           kind="stable").reset_index(drop=True)
 
 
-def merge_list(saved: pd.DataFrame, booked: pd.DataFrame,
+def merge_list(saved: pd.DataFrame, booked: pd.DataFrame, catalogue: pd.DataFrame,
                complete: bool = True) -> pd.DataFrame:
     """
     Fresh analysis + saved sheet → new list. Saved quantities and hand-added
     items survive. With complete=False (an order tab could not be read) no
     saved row is dropped and no frequency is lowered.
+    Category: catalogue first, then the order line, then what the sheet says —
+    so a category typed in the sheet for an "Others" item is kept.
     """
     saved = clean_list(saved)
     freq = {item_key(r[COL_CODE], r[COL_DESC]): r for r in booked.to_dict("records")}
+    cat_cat = dict(zip(catalogue[COL_CODE], catalogue[COL_CAT]))
     rows, seen = [], set()
     for r in saved.to_dict("records"):
         k = item_key(r[COL_CODE], r[COL_DESC])
@@ -245,7 +291,11 @@ def merge_list(saved: pd.DataFrame, booked: pd.DataFrame,
             now = max(now, r[COL_FREQ])
         elif now < MIN_BOOKINGS and not by_hand:
             continue
-        rows.append({**r, COL_FREQ: now})
+        cat = (cat_cat.get(r[COL_CODE])
+               or (freq[k][COL_CAT] if k in freq else categorise("", r[COL_DESC])))
+        if cat == CAT_OTHERS:
+            cat = r[COL_CAT] or CAT_OTHERS
+        rows.append({**r, COL_CAT: cat, COL_FREQ: now})
         seen.add(k)
     for k, r in freq.items():
         if k not in seen and r[COL_FREQ] >= MIN_BOOKINGS:
@@ -280,12 +330,14 @@ def save_list(df: pd.DataFrame) -> None:
     from services.sheets import _api_retry
     df = clean_list(df)
     values = [LIST_COLUMNS] + [
-        [r[COL_CODE], r[COL_DESC], int(r[COL_FREQ]), int(r[COL_QTY])]
+        [r[COL_CODE], r[COL_DESC], r[COL_CAT], int(r[COL_FREQ]), int(r[COL_QTY])]
         for r in df.to_dict("records")
     ]
     ws = _worksheet()
     old_rows = len(_api_retry(ws.get_all_values))
     values += [[""] * len(LIST_COLUMNS)] * max(old_rows - len(values), 0)
+    if ws.col_count < len(LIST_COLUMNS):      # tab made before Category existed
+        _api_retry(ws.add_cols, len(LIST_COLUMNS) - ws.col_count)
     if len(values) > ws.row_count:
         _api_retry(ws.add_rows, len(values) - ws.row_count + 100)
     _api_retry(ws.update, range_name="A1", values=values)
@@ -294,9 +346,10 @@ def save_list(df: pd.DataFrame) -> None:
 def refresh_list() -> tuple[pd.DataFrame, pd.DataFrame, list[str]]:
     """Re-run the analysis and save it. Returns (list, all booked items, failed tabs)."""
     tabs, failed = load_order_tabs()
-    booked = analyse_bookings(tabs, load_catalogue_items())
+    catalogue = load_catalogue_items()
+    booked = analyse_bookings(tabs, catalogue)
     saved = read_list()
-    merged = merge_list(saved, booked, complete=not failed)
+    merged = merge_list(saved, booked, catalogue, complete=not failed)
     if not merged.equals(saved):
         save_list(merged)
     return merged, booked, failed
