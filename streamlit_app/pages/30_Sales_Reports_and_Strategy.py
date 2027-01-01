@@ -67,6 +67,12 @@ from services.invoice_email_import import (  # noqa: E402
     _filter_invoices_by_month,
 )
 
+from services.bill_assignment import (  # noqa: E402
+    BILL_CATEGORIES,
+    assign_bills,
+    canonical_person,
+)
+
 _sr_load_invoice_sheet = load_invoice_sheet
 
 # ── Target-tracker service imports ────────────────────────────────────────────
@@ -152,14 +158,16 @@ def _sr_iq_target_rupees(sales_person: str, month_int: int, year_int: int) -> fl
         fy  = _sr_get_fy_str(month_int, year_int)
         mon = _SR_MONTH_NAMES.get(month_int, "").upper()
         match = iq_df[
-            (iq_df["SALES PERSON"].str.upper() == sales_person.strip().upper()) &
+            (iq_df["SALES PERSON"].map(canonical_person) == canonical_person(sales_person)) &
             (iq_df["FY"] == fy) &
             (iq_df["MONTH"].str.upper() == mon)
         ]
         if not match.empty:
             # Effective target = adjusted UPDATED TARGET where set, else TARGET.
             _col = "EFFECTIVE TARGET" if "EFFECTIVE TARGET" in match.columns else "TARGET"
-            return money(to_money(match.iloc[0][_col]) * 100_000)
+            # One row per name; a person listed under both their names adds up.
+            _rows = match.drop_duplicates(subset=["SALES PERSON"])
+            return money(sum((to_money(v) for v in _rows[_col]), to_money(0)) * 100_000)
     except Exception:
         pass
     return 0.0
@@ -212,8 +220,9 @@ def _sr_load_invoice_achievement(month_name: str) -> pd.DataFrame:
     # invoice amount for the month (an exact match), and surfaces the gap so it
     # can be fixed on the sheet.
     df.loc[df["SALES PERSON"].isin(["", "NAN", "NONE"]), "SALES PERSON"] = "UNKNOWN"
-    if df.empty:
-        return empty
+    # Invoices of B2B / FREE STOCK orders go to their own category instead of the
+    # salesperson (see services/bill_assignment.py). The total is unchanged.
+    df["SALES PERSON"] = assign_bills(df, _sr_load_iq_sales_people())
     # Exact (Decimal) per-salesperson sum, so the parts add up to the month
     # total to the paisa.
     return df.groupby("SALES PERSON", as_index=False)["AMOUNT"].agg(money_sum)
@@ -1460,7 +1469,11 @@ with st.expander("🎯 Sales Targets & Achievement Tracker", expanded=True):
             if _sr_inv_grp is not None and not _sr_inv_grp.empty:
                 _sr_invoice_sp.update(_sr_inv_grp["SALES PERSON"].tolist())
 
-        _sr_all_sp = sorted(set(s.strip().upper() for s in _sr_sales_people) | _sr_invoice_sp)
+        # B2B / FREE STOCK categories are listed after the people.
+        _sr_all_sp = sorted(
+            set(canonical_person(s, _sr_sales_people) for s in _sr_sales_people) | _sr_invoice_sp,
+            key=lambda s: (s in BILL_CATEGORIES, s),
+        )
 
         _sr_rows = []
         for _sr_sp in _sr_all_sp:
@@ -1471,6 +1484,7 @@ with st.expander("🎯 Sales Targets & Achievement Tracker", expanded=True):
                     "Month":            f"{calendar.month_name[_sr_m]} {_sr_y}",
                     "_month":           _sr_m,
                     "_year":            _sr_y,
+                    "_category":        _sr_sp in BILL_CATEGORIES,
                     "Sales Person":     _sr_sp,
                     "Target (₹)":       _sr_target,
                     "Achievement (₹)":  _sr_achievement,
@@ -1485,14 +1499,14 @@ with st.expander("🎯 Sales Targets & Achievement Tracker", expanded=True):
             (_sr_result_df["Target (₹)"] != 0) | (_sr_result_df["Achievement (₹)"] != 0)
         ].copy()
         _sr_result_df = _sr_result_df.sort_values(
-            ["_year", "_month", "Sales Person"]
+            ["_year", "_month", "_category", "Sales Person"]
         ).reset_index(drop=True)
 
         if _sr_result_df.empty:
             st.info("No targets set or sales recorded in this date range. Use the form above to set targets.")
         else:
             _sr_achieved_count  = int((_sr_result_df["Achieved %"] >= 100).sum())
-            _sr_total_sp_months = len(_sr_result_df)
+            _sr_total_sp_months = int((~_sr_result_df["_category"]).sum())
             _sr_total_target      = money_sum(_sr_result_df["Target (₹)"])
             _sr_total_achievement = money_sum(_sr_result_df["Achievement (₹)"])
             _sr_overall_pct     = (
@@ -1500,7 +1514,7 @@ with st.expander("🎯 Sales Targets & Achievement Tracker", expanded=True):
                 if _sr_total_target > 0 else 0.0
             )
 
-            if _sr_achieved_count == _sr_total_sp_months:
+            if 0 < _sr_total_sp_months == _sr_achieved_count:
                 _sr_mc, _sr_mi = "#2e7d32", "🏆"
                 _sr_mt = (f"Outstanding! Every salesperson has hit their target. "
                           f"The entire team is firing on all cylinders — keep this momentum going!")
@@ -1567,7 +1581,9 @@ with st.expander("🎯 Sales Targets & Achievement Tracker", expanded=True):
                 "Target source: **Incentive_Quarterly_Targets** (Lakh).  "
                 "Achievement source: **Taxable Value (without GST)** of WFX "
                 "invoices from the *SALE INVOICE- <Month>* sheets, grouped by "
-                "Sales Executive."
+                "Sales Executive. Invoices of **B2B** orders are under **B2B** "
+                "(except those of NAZRIN, SKS and BKD) and invoices of **FREE "
+                "STOCK** orders under **FREE STOCK**, not under a salesperson."
             )
 
             _sr_cur_m, _sr_cur_y = _sr_today_tgt.month, _sr_today_tgt.year
