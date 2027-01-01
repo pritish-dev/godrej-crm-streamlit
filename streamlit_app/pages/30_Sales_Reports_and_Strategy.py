@@ -1031,8 +1031,10 @@ with st.expander("🎯 Sales Targets & Achievement Tracker", expanded=True):
         st.caption(
             "**Monthly Target** = the store's official **100%** figure for the "
             "month. Salespeople are given individual targets which may add up to "
-            "*more* than this — that sum is the **Aspired Target** we always aim "
-            "for, shown as a % of the monthly target. Depending on the month's "
+            "*more* than this. The **Aspired Target** is the target in force for "
+            "the month: the individual targets, the monthly target or the custom "
+            "target. The achieved % is **always** worked out on the Monthly "
+            "Target. Depending on the month's "
             "performance, switch the team to **100%** or a **Custom %** of the "
             "monthly target: every salesperson's target is then rescaled in the "
             "same proportion (written to `UPDATED TARGET <MONTH>`; the original "
@@ -1092,7 +1094,6 @@ with st.expander("🎯 Sales Targets & Achievement Tracker", expanded=True):
             _sr_live = round(sum(_sr_eff_map.values()), 2)
 
             # ── 2) Summary ────────────────────────────────────────────────
-            _sr_stretch_pct = (_sr_stretch / _sr_monthly_tgt * 100) if _sr_monthly_tgt > 0 else 0.0
             _sr_ach_grp = _sr_load_invoice_achievement(calendar.month_name[_sr_st_month])
             _sr_ach_lakh = (
                 float(money_sum(_sr_ach_grp["AMOUNT"])) / 100_000
@@ -1104,13 +1105,23 @@ with st.expander("🎯 Sales Targets & Achievement Tracker", expanded=True):
                 _SR_MODE_CUSTOM: f"{_sr_custom_pct:g}% of monthly target (custom)",
             }.get(_sr_active_mode, _sr_active_mode)
 
+            # Aspired Target = the target in force for the month: the Monthly
+            # Target (100%), the Custom % of it, or the sum of the individual
+            # targets. Same rule as the ordering app's 4S Premier League.
+            _sr_aspired = (
+                round(_sr_monthly_tgt * (1.0 if _sr_active_mode == "100%"
+                                         else _sr_custom_pct / 100), 2)
+                if _sr_monthly_tgt > 0 and _sr_active_mode in ("100%", _SR_MODE_CUSTOM)
+                else _sr_live
+            )
+
             _sm1, _sm2, _sm3, _sm4 = st.columns(4)
             _sm1.metric("Monthly Target (100%)",
                         _sr_fmt_lakh(_sr_monthly_tgt) if _sr_monthly_tgt > 0 else "Not set")
             _sm2.metric(
-                "Aspired Target (sum of individual)",
-                _sr_fmt_lakh(_sr_stretch),
-                (f"{_sr_stretch_pct:.1f}% of monthly target"
+                "Aspired Target",
+                _sr_fmt_lakh(_sr_aspired),
+                (f"{_sr_aspired / _sr_monthly_tgt * 100:.1f}% of monthly target"
                  if _sr_monthly_tgt > 0 else None),
                 delta_color="off",
             )
@@ -1119,17 +1130,16 @@ with st.expander("🎯 Sales Targets & Achievement Tracker", expanded=True):
             _sm4.metric(
                 "Achieved so far",
                 f"{_sr_ach_lakh:.2f} L",
-                (f"{_sr_ach_lakh / _sr_monthly_tgt * 100:.1f}% of 100% · "
-                 f"{(_sr_ach_lakh / _sr_stretch * 100) if _sr_stretch else 0:.1f}% of aspired"
+                (f"{_sr_ach_lakh / _sr_monthly_tgt * 100:.1f}% of monthly target"
                  if _sr_monthly_tgt > 0 else None),
                 delta_color="off",
             )
             if _sr_monthly_tgt > 0:
                 st.progress(
-                    min(_sr_ach_lakh / _sr_stretch, 1.0) if _sr_stretch > 0 else 0.0,
-                    text=(f"Aim: {_sr_fmt_lakh(_sr_stretch)} Aspired Target "
-                          f"({_sr_stretch_pct:.0f}% of monthly) · "
-                          f"100% = {_sr_fmt_lakh(_sr_monthly_tgt)} · "
+                    min(max(_sr_ach_lakh / _sr_monthly_tgt, 0.0), 1.0),
+                    text=(f"Achieved {_sr_ach_lakh / _sr_monthly_tgt * 100:.1f}% of the "
+                          f"Monthly Target {_sr_fmt_lakh(_sr_monthly_tgt)} · "
+                          f"Aspired Target = {_sr_fmt_lakh(_sr_aspired)} · "
                           f"Custom {_sr_custom_pct:g}% = "
                           f"{_sr_fmt_lakh(_sr_monthly_tgt * _sr_custom_pct / 100)}"),
                 )
@@ -1509,10 +1519,27 @@ with st.expander("🎯 Sales Targets & Achievement Tracker", expanded=True):
             _sr_total_sp_months = int((~_sr_result_df["_category"]).sum())
             _sr_total_target      = money_sum(_sr_result_df["Target (₹)"])
             _sr_total_achievement = money_sum(_sr_result_df["Achievement (₹)"])
-            _sr_overall_pct     = (
-                _sr_total_achievement / _sr_total_target * 100
-                if _sr_total_target > 0 else 0.0
-            )
+            # Overall % is ALWAYS on the store's Monthly Target (100%), whichever
+            # target is active. Months with no Monthly Target saved are left out.
+            _sr_store_tgt, _sr_store_ach, _sr_no_store_tgt = 0.0, 0.0, []
+            for _sr_m4, _sr_y4 in _sr_month_list:
+                _sr_mt_lakh = 0.0
+                if _SR_IQ_AVAILABLE:
+                    _sr_mt_lakh = float(_sr_get_monthly_store_setting(
+                        _sr_get_fy_str(_sr_m4, _sr_y4),
+                        _SR_MONTH_NAMES[_sr_m4])["monthly_target"])
+                if _sr_mt_lakh <= 0:
+                    _sr_no_store_tgt.append(f"{calendar.month_name[_sr_m4]} {_sr_y4}")
+                    continue
+                _sr_store_tgt += _sr_mt_lakh * 100_000
+                _sr_store_ach += float(money_sum(_sr_result_df.loc[
+                    (_sr_result_df["_month"] == _sr_m4)
+                    & (_sr_result_df["_year"] == _sr_y4), "Achievement (₹)"]))
+            _sr_has_store_tgt = _sr_store_tgt > 0
+            _sr_overall_pct = (_sr_store_ach / _sr_store_tgt * 100
+                               if _sr_has_store_tgt else 0.0)
+            _sr_team_at = (f"The team is at {_sr_overall_pct:.1f}% of the Monthly Target"
+                           if _sr_has_store_tgt else "The Monthly Target is not set yet")
 
             if 0 < _sr_total_sp_months == _sr_achieved_count:
                 _sr_mc, _sr_mi = "#2e7d32", "🏆"
@@ -1521,15 +1548,15 @@ with st.expander("🎯 Sales Targets & Achievement Tracker", expanded=True):
             elif _sr_achieved_count > 0:
                 _sr_mc, _sr_mi = "#1565c0", "🌟"
                 _sr_mt = (f"{_sr_achieved_count} out of {_sr_total_sp_months} salesperson-months have crossed "
-                          f"the target! The team is at {_sr_overall_pct:.1f}% overall — "
+                          f"their target! {_sr_team_at} — "
                           f"push harder and bring everyone across the finish line!")
             elif _sr_overall_pct >= 80:
                 _sr_mc, _sr_mi = "#e65100", "💪"
-                _sr_mt = (f"So close! The team is at {_sr_overall_pct:.1f}% of target. "
+                _sr_mt = (f"So close! {_sr_team_at}. "
                           f"One final push this month can make all the difference — you've got this!")
             else:
                 _sr_mc, _sr_mi = "#b71c1c", "🔥"
-                _sr_mt = (f"The team is at {_sr_overall_pct:.1f}% of target. "
+                _sr_mt = (f"{_sr_team_at}. "
                           f"Every conversation is an opportunity — believe in yourselves and make it happen!")
 
             st.markdown(f"""
@@ -1542,11 +1569,20 @@ with st.expander("🎯 Sales Targets & Achievement Tracker", expanded=True):
             </div>
             """, unsafe_allow_html=True)
 
-            _sr_sk1, _sr_sk2, _sr_sk3, _sr_sk4 = st.columns(4)
-            _sr_sk1.metric("🎯 Total Target",      fmt_inr(_sr_total_target))
+            _sr_sk0, _sr_sk1, _sr_sk2, _sr_sk3, _sr_sk4 = st.columns(5)
+            _sr_sk0.metric("🎯 Monthly Target",
+                           fmt_inr(_sr_store_tgt) if _sr_has_store_tgt else "Not set")
+            _sr_sk1.metric("🚀 Aspired Target",    fmt_inr(_sr_total_target),
+                           help="Sum of the salespeople's active targets.")
             _sr_sk2.metric("💰 Total Achievement", fmt_inr(_sr_total_achievement))
-            _sr_sk3.metric("📈 Overall %",         f"{_sr_overall_pct:.1f}%")
+            _sr_sk3.metric("📈 Overall %",
+                           f"{_sr_overall_pct:.1f}%" if _sr_has_store_tgt else "—",
+                           help="Achievement ÷ Monthly Target (100%), whichever "
+                                "target mode is active.")
             _sr_sk4.metric("🏅 Targets Hit",       f"{_sr_achieved_count} / {_sr_total_sp_months}")
+            if _sr_no_store_tgt:
+                st.caption("Overall % leaves out months with no Monthly Target saved: "
+                           + ", ".join(_sr_no_store_tgt) + ".")
 
             def _sr_row_style(row):
                 pct = row["Achieved %"]
