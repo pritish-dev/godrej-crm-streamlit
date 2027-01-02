@@ -121,6 +121,13 @@ def _sr_fmt_lakh(v) -> str:
     return f"{txt} L"
 
 
+def _sr_target_input_to_lakh(v) -> float:
+    """Typed target -> Lakh. Accepts rupees (900000) or Lakh (9): an amount
+    below 1,000 can only be Lakh, as no monthly target is under ₹1,000."""
+    n = float(v or 0)
+    return n if n < 1_000 else n / 100_000
+
+
 _SR_MONTH_NAMES = {
     1: "JANUARY", 2: "FEBRUARY", 3: "MARCH", 4: "APRIL",
     5: "MAY", 6: "JUNE", 7: "JULY", 8: "AUGUST",
@@ -966,42 +973,48 @@ with st.expander("🎯 Sales Targets & Achievement Tracker", expanded=True):
     else:
         st.subheader("✏️ Set / Update Monthly Target")
 
-        with st.form("sr_set_target_form", clear_on_submit=False):
-            _sr_fc1, _sr_fc2, _sr_fc3, _sr_fc4 = st.columns([2, 1, 1, 2])
+        # These pickers stay OUTSIDE the form: the amount box is prefilled from
+        # them, and inside a form that prefill only refreshes on Save, which
+        # replaced the amount just typed with the old target (or 0).
+        _sr_fc1, _sr_fc2, _sr_fc3 = st.columns([2, 1, 1])
+        with _sr_fc1:
+            _sr_selected_sp = st.selectbox(
+                "Sales Person", options=_sr_sales_people,
+                help="Salespeople are read from the Incentive_Quarterly_Targets sheet",
+            )
+        with _sr_fc2:
+            _sr_today_form = datetime.now().date()
+            _sr_selected_month = st.selectbox(
+                "Month",
+                options=list(range(1, 13)),
+                index=_sr_today_form.month - 1,
+                format_func=lambda m: calendar.month_name[m],
+            )
+        with _sr_fc3:
+            _sr_year_opts = list(range(2026, _sr_today_form.year + 2))
+            _sr_selected_year = st.selectbox(
+                "Year",
+                options=_sr_year_opts,
+                index=_sr_year_opts.index(_sr_today_form.year),
+            )
 
-            with _sr_fc1:
-                _sr_selected_sp = st.selectbox(
-                    "Sales Person", options=_sr_sales_people,
-                    help="Salespeople are read from the Incentive_Quarterly_Targets sheet",
-                )
-            with _sr_fc2:
-                _sr_today_form = datetime.now().date()
-                _sr_selected_month = st.selectbox(
-                    "Month",
-                    options=list(range(1, 13)),
-                    index=_sr_today_form.month - 1,
-                    format_func=lambda m: calendar.month_name[m],
-                )
-            with _sr_fc3:
-                _sr_selected_year = st.selectbox(
-                    "Year",
-                    options=list(range(2026, _sr_today_form.year + 2)),
-                    index=0,
-                )
-            with _sr_fc4:
-                _sr_existing_target = _sr_iq_target_rupees(_sr_selected_sp, _sr_selected_month, _sr_selected_year)
-                _sr_target_value = st.number_input(
-                    "Target (₹)", min_value=0.0,
-                    value=_sr_existing_target, step=50000.0, format="%.2f",
-                    help="Enter the target in rupees (e.g. 2000000). Saved in Lakh.",
-                )
+        with st.form("sr_set_target_form", clear_on_submit=False):
+            _sr_existing_target = _sr_iq_target_rupees(_sr_selected_sp, _sr_selected_month, _sr_selected_year)
+            _sr_target_value = st.number_input(
+                "Target (₹ or Lakh)", min_value=0.0,
+                value=float(_sr_existing_target), step=50000.0, format="%.2f",
+                key=f"sr_target_{_sr_selected_sp}_{_sr_selected_year}_{_sr_selected_month}",
+                help="Type rupees (e.g. 900000) or Lakh (e.g. 9). Any amount "
+                     "below 1,000 is read as Lakh.",
+            )
+            st.caption("For ₹9 Lakh type either **9** or **900000**.")
 
             _sr_submitted = st.form_submit_button("💾 Save Target", use_container_width=True, type="primary")
             if _sr_submitted:
                 if not _SR_IQ_AVAILABLE:
                     st.error("❌ Incentive_Quarterly_Targets service is unavailable.")
                 else:
-                    _sr_target_lakh = float(_sr_target_value) / 100_000
+                    _sr_target_lakh = _sr_target_input_to_lakh(_sr_target_value)
                     _sr_fy = _sr_get_fy_str(_sr_selected_month, _sr_selected_year)
                     _sr_mon_name = _SR_MONTH_NAMES.get(_sr_selected_month, "")
                     try:
@@ -1213,9 +1226,10 @@ with st.expander("🎯 Sales Targets & Achievement Tracker", expanded=True):
                             step=100000.0,
                             format="%.2f",
                             help="Enter the store's official 100% target in rupees "
-                                 "(e.g. 4200000 for ₹42 Lakh). Saved in Lakh.",
+                                 "(e.g. 4200000 for ₹42 Lakh), or just in Lakh (42). "
+                                 "Any amount below 1,000 is read as Lakh.",
                         )
-                        st.caption(f"= {_sr_fmt_lakh(_sr_mt_input / 100_000)}")
+                        st.caption(f"= {_sr_fmt_lakh(_sr_target_input_to_lakh(_sr_mt_input))}")
                     with _mf2:
                         st.write("")
                         st.write("")
@@ -1226,7 +1240,8 @@ with st.expander("🎯 Sales Targets & Achievement Tracker", expanded=True):
                 if _sr_mt_save:
                     try:
                         _sr_mt_res = _sr_set_monthly_store_target(
-                            _sr_st_fy, _sr_st_mon, float(_sr_mt_input) / 100_000)
+                            _sr_st_fy, _sr_st_mon,
+                            _sr_target_input_to_lakh(_sr_mt_input))
                     except Exception as _sr_exc:
                         _sr_mt_res = {"ok": False, "msg": f"Failed to save: {_sr_exc}"}
                     if _sr_mt_res.get("ok"):
